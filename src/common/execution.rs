@@ -338,3 +338,46 @@ impl Executor {
         Ok(response_map)
     }
 }
+
+/// Research-only executor that simulates but doesn't execute transactions
+pub struct ResearchExecutor {
+    pub provider: Arc<Provider<Ws>>,
+    pub abi: Abi,
+}
+
+impl ResearchExecutor {
+    pub fn new(provider: Arc<Provider<Ws>>) -> Self {
+        let abi = Abi::new();
+        Self { provider, abi }
+    }
+
+    /// Simulate a bundle without executing it
+    pub async fn simulate_bundle(&self, bundle: &SandoBundle) -> Result<()> {
+        println!("[RESEARCH] Simulating bundle:");
+        println!("  - Frontrun tx: {:?}", bundle.frontrun_tx);
+        println!("  - Victim txs: {} transactions", bundle.victim_txs.len());
+        println!("  - Backrun tx: {:?}", bundle.backrun_tx);
+        
+        // Here you could add actual simulation logic using the provider
+        // For now, just log the bundle structure
+        Ok(())
+    }
+
+    /// Convert to bundle request format (for simulation purposes)
+    pub fn to_sando_bundle_request(
+        &self,
+        _bundle: SandoBundle,
+        _block_number: U64,
+        _bribe_pct: u64,
+    ) -> Result<BundleRequest> {
+        // Return a dummy bundle request for research purposes
+        // In a real implementation, you'd construct the actual bundle
+        unimplemented!("Bundle creation not implemented in research mode");
+    }
+
+    /// Simulate bundle broadcast (doesn't actually broadcast)
+    pub async fn broadcast_bundle(&self, _bundle_request: BundleRequest) -> Result<()> {
+        println!("[RESEARCH] Bundle broadcast simulated (no actual broadcast)");
+        Ok(())
+    }
+}

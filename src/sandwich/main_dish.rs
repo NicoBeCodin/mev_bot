@@ -323,3 +323,55 @@ pub async fn main_dish(
 
     Ok(())
 }
+
+/// Research-only version of main_dish that analyzes sandwiches without executing them
+pub async fn research_main_dish(
+    _provider: &Arc<Provider<Ws>>,
+    alert: &crate::common::alert::ResearchAlert,
+    executor: &crate::common::execution::ResearchExecutor,
+    new_block: &NewBlock,
+    _owner: H160, // Not used in research mode
+    _bot_address: H160, // Not used in research mode
+    _bribe_pct: U256, // Not used in research mode
+    promising_sandwiches: &HashMap<H256, Vec<Sandwich>>,
+    _simulated_bundle_ids: &mut BoundedVecDeque<String>, // Not used in research mode
+    _pending_txs: &HashMap<H256, PendingTxInfo>,
+) -> Result<()> {
+    info!("[RESEARCH] Analyzing {} promising sandwiches", promising_sandwiches.len());
+
+    for (promising_tx_hash, sandwiches) in promising_sandwiches {
+        info!("[RESEARCH] Analyzing victim tx: {:?}", promising_tx_hash);
+        
+        for (i, sandwich) in sandwiches.iter().enumerate() {
+            info!("[RESEARCH] Sandwich {}: Amount in = {}, Target pair = {:?}", 
+                i, sandwich.amount_in, sandwich.swap_info.target_pair);
+            
+            // Analyze the sandwich opportunity
+            if let Some(optimized) = &sandwich.optimized_sandwich {
+                info!("[RESEARCH] Optimized sandwich found:");
+                info!("  - Amount in: {}", optimized.amount_in);
+                info!("  - Max revenue: {}", optimized.max_revenue);
+                info!("  - Front gas: {} / Back gas: {}", 
+                    optimized.front_gas_used, optimized.back_gas_used);
+                
+                // Simulate the bundle without executing it
+                if let Err(e) = executor.simulate_bundle(&SandoBundle {
+                    frontrun_tx: ethers::types::transaction::eip2718::TypedTransaction::Legacy(Default::default()), // Dummy
+                    victim_txs: vec![], // Would be filled with actual victim txs
+                    backrun_tx: ethers::types::transaction::eip2718::TypedTransaction::Legacy(Default::default()), // Dummy
+                }).await {
+                    warn!("[RESEARCH] Bundle simulation failed: {:?}", e);
+                }
+            } else {
+                info!("[RESEARCH] Sandwich not yet optimized");
+            }
+        }
+    }
+
+    // Send research summary
+    let summary = format!("[Block #{:?}] Analyzed {} sandwiches", 
+        new_block.block_number, promising_sandwiches.len());
+    alert.send(&summary).await?;
+
+    Ok(())
+}

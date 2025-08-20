@@ -21,3 +21,10 @@ https://twitter.com/solidquant
 ⚡️ Come join our Discord community to take this journey together:
 
 [👨‍👩‍👦‍👦 Join the Solid Quant Discord Server!](https://discord.com/invite/e6KpjTQP98)
+
+### This is the Polygon Fork
+
+Polygon has faster (2s) blocktimes
+
+# TODO
+- RPC Fetch for pending txs could be done better with more async calls

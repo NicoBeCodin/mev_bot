@@ -54,3 +54,36 @@ impl Alert {
         Ok(())
     }
 }
+
+/// Research-only alert system that logs to console instead of sending Telegram messages
+pub struct ResearchAlert;
+
+impl ResearchAlert {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub async fn send(&self, message: &str) -> Result<()> {
+        // Log to console instead of sending Telegram
+        println!("[RESEARCH ALERT] {}", message);
+        Ok(())
+    }
+
+    pub async fn send_bundle_sent(
+        &self,
+        block_number: U64,
+        tx_hash: H256,
+        gambit_hash: H256,
+    ) -> Result<()> {
+        let eigenphi_url = format!("https://eigenphi.io/mev/eigentx/{:?}", tx_hash);
+        let gambit_url = format!("https://gmbit-co.vercel.app/auction?txHash={:?}", tx_hash);
+        let mut message = format!("[Block #{:?}] Bundle sent: {:?}", block_number, tx_hash);
+        message = format!("{}\n-Eigenphi: {}", message, eigenphi_url);
+        message = format!("{}\n-Gambit: {}", message, gambit_url);
+        message = format!("{}\n-Gambit bundle hash: {:?}", message, gambit_hash);
+        
+        // Log to console instead of sending Telegram
+        println!("[RESEARCH ALERT] {}", message);
+        Ok(())
+    }
+}
