@@ -224,3 +224,100 @@ pub fn return_main_and_target_currency(token0: H160, token1: H160) -> Option<(H1
         return Some((token1, token0));
     }
 }
+
+
+
+// ---- helpers you likely already have ----
+#[inline]
+fn to_h160(s: &str) -> H160 {
+    s.parse::<H160>().expect("valid address")
+}
+
+#[inline]
+fn normalize_matic(addr: H160) -> H160 {
+    let matic_native = to_h160(MATIC_NATIVE);
+    let wmatic = to_h160(WMATIC);
+    if addr == matic_native { wmatic } else { addr }
+}
+
+// ----------------- MainCurrency -----------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainCurrency {
+    WMATIC,
+    USDCNative,
+    USDCBridged,
+    USDT,
+    DAI,
+    WETH,
+    Default, // falls back to WMATIC behavior on Polygon
+}
+
+impl MainCurrency {
+    pub fn new(address: H160) -> Self {
+        let a = normalize_matic(address);
+        if a == to_h160(WMATIC)               { MainCurrency::WMATIC }
+        else if a == to_h160(USDC_POLYGON_NATIVE)  { MainCurrency::USDCNative }
+        else if a == to_h160(USDC_POLYGON_BRIDGED) { MainCurrency::USDCBridged }
+        else if a == to_h160(USDT_POLYGON)    { MainCurrency::USDT }
+        else if a == to_h160(DAI_POLYGON)     { MainCurrency::DAI }
+        else if a == to_h160(WETH_POLYGON)    { MainCurrency::WETH }
+        else                                   { MainCurrency::Default }
+    }
+
+    /// Polygon decimals (stablecoins=6; others=18)
+    pub fn decimals(&self) -> u8 {
+        match self {
+            MainCurrency::USDCNative | MainCurrency::USDCBridged | MainCurrency::USDT => 6,
+            MainCurrency::WMATIC | MainCurrency::DAI | MainCurrency::WETH | MainCurrency::Default => 18,
+        }
+    }
+
+    /// Storage slot for balances (keep your existing constants; default to WETH slot if unknown).
+    /// If you don't have slots for the new variants, point them to your default.
+    pub fn balance_slot(&self) -> i32 {
+        match self {
+            // map to whatever you already use in your codebase:
+            // (replace these with your actual constants if you have them)
+            MainCurrency::WETH        => WETH_BALANCE_SLOT,
+            MainCurrency::USDT        => USDT_BALANCE_SLOT,
+            MainCurrency::USDCNative 
+            | MainCurrency::USDCBridged => USDC_BALANCE_SLOT, // reuse if you have only one
+            // if you have dedicated slots, use them here:
+            // MainCurrency::USDCNative  => USDCN_BALANCE_SLOT,
+            // MainCurrency::USDCBridged => USDCB_BALANCE_SLOT,
+            // otherwise default:
+            MainCurrency::WMATIC | MainCurrency::DAI | MainCurrency::Default => WETH_BALANCE_SLOT,
+        }
+    }
+
+    /// Importance scoring for Polygon routing/liquidity
+    /// (higher = more “main”): USDC(native) > USDC.e ≥ WMATIC > USDT ≥ DAI > WETH
+    pub fn weight(&self) -> u8 {
+        match self {
+            MainCurrency::USDCNative  => 6,
+            MainCurrency::USDCBridged => 5,
+            MainCurrency::WMATIC      => 4,
+            MainCurrency::USDT        => 3,
+            MainCurrency::DAI         => 2,
+            MainCurrency::WETH        => 1,
+            MainCurrency::Default     => 4, // treat unknown as WMATIC-ish on Polygon
+        }
+    }
+}
+
+// quick helper
+#[inline]
+pub fn is_main_currency(addr: H160) -> bool {
+    matches!(
+        MainCurrency::new(addr),
+        MainCurrency::WMATIC
+            | MainCurrency::USDCNative
+            | MainCurrency::USDCBridged
+            | MainCurrency::USDT
+            | MainCurrency::DAI
+            | MainCurrency::WETH
+    )
+}
+
+
+

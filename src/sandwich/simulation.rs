@@ -9,8 +9,9 @@ use log::info;
 use revm::primitives::{Bytecode, U256 as rU256};
 use std::{collections::HashMap, default::Default, str::FromStr, sync::Arc};
 
+use crate::common::quickswap::*;
 use crate::common::bytecode::SANDOOO_BYTECODE;
-use crate::common::constants::{USDC, USDT};
+use crate::common::constants::{DAI_POLYGON, USDC, USDC_POLYGON_BRIDGED, USDC_POLYGON_NATIVE, USDT, USDT_POLYGON};
 use crate::common::evm::{EvmSimulator, Tx, VictimTx};
 use crate::common::pools::Pool;
 use crate::common::streams::{NewBlock, NewPendingTx};
@@ -120,6 +121,121 @@ pub async fn debug_trace_call(
         _ => Ok(None),
     }
 }
+
+
+
+// Updated: include DAI and optionally don’t drop alt–alt pairs
+fn choose_main_vs_target_polygon(t0: Address, t1: Address) -> Option<(Address, Address, bool)> {
+    let wmatic: Address = WMATIC.parse().ok()?;
+    let usdt:   Address = USDT_POLYGON.parse().ok()?;
+    let usdc_bridged:   Address = USDC_POLYGON_BRIDGED.parse().ok()?;
+    let usdc_native: Address = USDC_POLYGON_NATIVE.parse().ok()?;
+    let dai:    Address = DAI_POLYGON.parse().ok()?;
+    let is_main = |a: Address| a == wmatic || a == usdc_bridged || a == usdt || a == dai || a==usdc_native;
+
+    match (is_main(t0), is_main(t1)) {
+        (true,  false) => Some((t0, t1, true)),   // token0 is main
+        (false, true ) => Some((t1, t0, false)),  // token1 is main
+        // If you want to keep alt–alt pairs, default to token0 as “main”:
+        (false, false) => Some((t0, t1, true)),
+        // If both are main (rare), default to token0:
+        (true,  true ) => Some((t0, t1, true)),
+    }
+}
+
+/// Decode pending QuickSwap router tx and produce one SwapInfo per hop in `path`.
+pub async fn extract_swap_info_polygon(
+    provider: &Arc<Provider<Ws>>,
+    _new_block: &NewBlock,
+    pending_tx: &NewPendingTx,
+    pools_map: &HashMap<H160, Pool>,
+) -> anyhow::Result<Vec<SwapInfo>> {
+    let mut out = Vec::new();
+    let tx = &pending_tx.tx;
+
+    // Only QuickSwap router *pending* transactions
+    if tx.block_number.is_some() || tx.to != Some(*QUICKSWAP_ROUTER_ADDR) {
+        return Ok(out);
+    }
+
+    // Decode router calldata using your existing helper
+    let Some(action) = parse_quickswap_tx(tx) else { return Ok(out) };
+
+    // Pull the path out of the action
+    let path: Vec<Address> = match &action {
+        QuickSwapAction::SwapExactTokensForTokens{path, ..}
+        | QuickSwapAction::SwapExactTokensForETH{path, ..}
+        | QuickSwapAction::SwapExactETHForTokens{path, ..}
+        | QuickSwapAction::SwapTokensForExactTokens{path, ..}
+        | QuickSwapAction::SwapTokensForExactETH{path, ..}
+        | QuickSwapAction::SwapETHForExactTokens{path, ..}
+        | QuickSwapAction::SwapExactTokensForTokensSupportingFeeOnTransferTokens{path, ..}
+        | QuickSwapAction::SwapExactTokensForETHSupportingFeeOnTransferTokens{path, ..}
+        | QuickSwapAction::SwapExactETHForTokensSupportingFeeOnTransferTokens{path, ..} => path.clone(),
+    };
+
+    if path.len() < 2 {
+        return Ok(out);
+    }
+
+    // Prepare factory
+    let factory = IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
+
+    // For each hop A -> B, resolve pair & build SwapInfo
+    for w in path.windows(2) {
+        let a = w[0];
+        let b = w[1];
+
+        // Resolve pair address via factory
+        let pair_addr: Address = factory.get_pair(a, b).call().await?;
+        if pair_addr.is_zero() {
+            // Tx might revert; still continue to next hop
+            log::debug!("getPair({:?},{:?}) returned 0x0; skipping hop", a, b);
+            continue;
+        }
+
+        // Get token0/token1 (prefer pools_map)
+        let (token0, token1) = if let Some(pool) = pools_map.get(&pair_addr) {
+            (pool.token0.into(), pool.token1.into())
+        } else {
+            let pair = IUniswapV2Pair::new(pair_addr, provider.clone());
+            let token0: Address = pair.token_0().call().await?;
+            let token1: Address = pair.token_1().call().await?;
+            (token0, token1)
+        };
+
+        // Choose main vs target (now includes DAI; doesn’t drop alt–alt)
+        let Some((main_currency, target_token, token0_is_main)) = choose_main_vs_target_polygon(token0, token1) else {
+            // Shouldn’t happen with the defaulting above, but keep a guard
+            log::debug!("could not classify main/target for pair {:?}", pair_addr);
+            continue;
+        };
+
+        // Derive direction from hop orientation:
+        // if input token (a) is token0, it’s “zero-for-one” (token0 -> token1)
+        let zero_for_one = a == token0;
+        let direction = if token0_is_main {
+            if zero_for_one { SwapDirection::Buy } else { SwapDirection::Sell }
+        } else {
+            if zero_for_one { SwapDirection::Sell } else { SwapDirection::Buy }
+        };
+
+        out.push(SwapInfo {
+            tx_hash: tx.hash,
+            target_pair: pair_addr,
+            main_currency,
+            target_token,
+            version: 2,
+            token0_is_main,
+            direction,
+        });
+    }
+
+    Ok(out)
+}
+
+
+
 
 pub async fn extract_swap_info(
     provider: &Arc<Provider<Ws>>,

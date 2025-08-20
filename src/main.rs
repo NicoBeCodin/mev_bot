@@ -8,8 +8,10 @@ use tokio::task::JoinSet;
 use sandooo::common::constants::{Env, ResearchEnv};
 use sandooo::common::streams::{stream_new_blocks, stream_pending_transactions, Event};
 use sandooo::common::utils::setup_logger;
-use sandooo::sandwich::strategy::{run_sandwich_strategy, run_research_sandwich_strategy};
+use sandooo::sandwich::strategy::{ run_research_sandwich_strategy_polygon, run_sandwich_strategy};
 
+
+//ADAPTING TO POLYGON
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv::dotenv().ok();
@@ -36,7 +38,7 @@ async fn main() -> Result<()> {
             event_sender.clone(),
         ));
         info!("Streaming pending transactions...");
-        set.spawn(run_research_sandwich_strategy(
+        set.spawn(run_research_sandwich_strategy_polygon(
             provider.clone(),
             event_sender.clone(),
         ));

@@ -9,15 +9,16 @@ use std::{collections::HashMap, str::FromStr, sync::Arc};
 use tokio::sync::broadcast::Sender;
 
 use crate::common::alert::Alert;
-use crate::common::constants::Env;
+use crate::common::constants::{Env, DEX_ADDRS};
 use crate::common::execution::Executor;
 use crate::common::pools::{load_all_pools, Pool};
-use crate::common::streams::{Event, NewBlock};
+use crate::common::quickswap::QUICKSWAP_ROUTER_ADDR;
+use crate::common::streams::{Event, NewBlock, NewPendingTx};
 use crate::common::tokens::load_all_tokens;
 use crate::common::utils::calculate_next_block_base_fee;
 use crate::sandwich::appetizer::appetizer;
 use crate::sandwich::main_dish::main_dish;
-use crate::sandwich::simulation::{extract_swap_info, PendingTxInfo, Sandwich};
+use crate::sandwich::simulation::{extract_swap_info, extract_swap_info_polygon, PendingTxInfo, Sandwich};
 
 pub async fn run_sandwich_strategy(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
     let env = Env::new();
@@ -229,8 +230,14 @@ pub async fn run_sandwich_strategy(provider: Arc<Provider<Ws>>, event_sender: Se
     }
 }
 
+#[inline]
+pub fn is_pending_dex_tx(pending_tx: &NewPendingTx) -> bool {
+    let tx =&pending_tx.tx;
+    tx.block_number.is_none() && tx.to.map(|a| DEX_ADDRS.contains(&a)).unwrap_or(false)
+}
+
 /// Research-only version of the sandwich strategy that analyzes opportunities without executing them
-pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
+pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
     let env = crate::common::constants::ResearchEnv::new();
 
     let (pools, prev_pool_id) = load_all_pools(env.wss_url.clone(), 100000000, 50000)
@@ -293,31 +300,10 @@ pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_s
     loop {
         match event_receiver.recv().await {
             Ok(event) => match event {
+                //This is consuming useless rpc calls
                 Event::Block(block) => {
                     new_block = block;
                     info!("[RESEARCH] [Block #{:?}]", new_block.block_number);
-
-                    // remove confirmed transactions
-                    let block_with_txs = provider
-                        .get_block_with_txs(new_block.block_number)
-                        .await
-                        .unwrap()
-                        .unwrap();
-
-                    let txs: Vec<H256> = block_with_txs
-                        .transactions
-                        .into_iter()
-                        .map(|tx| tx.hash)
-                        .collect();
-
-                    for tx_hash in &txs {
-                        if pending_txs.contains_key(tx_hash) {
-                            // Remove any pending txs that have been confirmed
-                            let _removed = pending_txs.remove(tx_hash).unwrap();
-                            promising_sandwiches.remove(tx_hash);
-                            info!("[RESEARCH] Confirmed tx removed: {:?}", tx_hash);
-                        }
-                    }
 
                     // remove pending txs older than 5 blocks
                     pending_txs.retain(|_, v| {
@@ -326,7 +312,7 @@ pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_s
                     promising_sandwiches.retain(|h, _| pending_txs.contains_key(h));
                 }
                 Event::PendingTx(mut pending_tx) => {
-                    info!("[RESEARCH] Pending tx: {:?}", pending_tx.tx.hash);
+                    // info!("[RESEARCH] Pending tx: {:?}", pending_tx.tx.hash);
                     let tx_hash = pending_tx.tx.hash;
                     let already_received = pending_txs.contains_key(&tx_hash);
 
@@ -343,7 +329,7 @@ pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_s
                                     pending_txs.remove(&tx_hash);
                                 }
                                 None => {
-                                    info!("[RESEARCH] Pending tx: {:?} should be added", tx_hash);
+                                    // info!("[RESEARCH] Pending tx: {:?} should be added", tx_hash);
                                     should_add = true;
                                 }
                             },
@@ -351,29 +337,46 @@ pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_s
                         }
                     }
 
-                    let mut victim_gas_price = U256::zero();
-                    //This is for etheureum mainnet
-                    match pending_tx.tx.transaction_type {
-                        Some(tx_type) => {
-                            if tx_type == U64::zero() {
-                                victim_gas_price = pending_tx.tx.gas_price.unwrap_or_default();
-                                should_add = victim_gas_price >= new_block.base_fee;
-                            } else if tx_type == U64::from(2) {
-                                victim_gas_price =
-                                    pending_tx.tx.max_fee_per_gas.unwrap_or_default();
-                                should_add = victim_gas_price >= new_block.base_fee;
-                            }
-                        }
-                        _ => {}
+                    let victim_gas_price = pending_tx.tx.gas_price.unwrap_or(U256::one());
+                    if victim_gas_price==U256::one(){
+                        info!("Probably failed getting tx gas price {:?}", pending_tx.tx.hash);
                     }
+                    // info!("Victim gas price: {:?}", victim_gas_price);
 
-                    let swap_info = if should_add {
-                        match extract_swap_info(&provider, &new_block, &pending_tx, &pools_map)
+                    //This is for etheureum mainnet
+                    // match pending_tx.tx.transaction_type {
+                    //     Some(tx_type) => {
+                    //         if tx_type == U64::zero() {
+                    //             victim_gas_price = pending_tx.tx.gas_price.unwrap_or_default();
+                    //             should_add = victim_gas_price >= new_block.base_fee;
+                    //         } else if tx_type == U64::from(2) {
+                    //             victim_gas_price =
+                    //                 pending_tx.tx.max_fee_per_gas.unwrap_or_default();
+                    //             should_add = victim_gas_price >= new_block.base_fee;
+                    //         }
+                    //     }
+                    //     _ => {}
+                    // }
+                    
+                    should_add = is_pending_dex_tx(&pending_tx);
+                    if should_add {
+                        info!("Pending DEX Tx: {:?}", pending_tx);
+                    }
+                    let swap_info = if should_add  && pending_tx.tx.to == Some(*QUICKSWAP_ROUTER_ADDR){
+
+                        match extract_swap_info_polygon(&provider, &new_block, &pending_tx, &pools_map)
                             .await
                         {
-                            Ok(swap_info) => swap_info,
+                            Ok(swap_info) =>{
+                                if swap_info.len() !=0{
+                                    info!("SwapInfo gotten succesfully");
+                                    info!("{:?}", swap_info);
+
+                                }
+                                swap_info
+                            } 
                             Err(e) => {
-                                warn!("[RESEARCH] extract_swap_info error: {e:?}");
+                                warn!("[RESEARCH] extract_swap_info_polygon error: {e:?}");
                                 Vec::new()
                             }
                         }
@@ -388,7 +391,7 @@ pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_s
                             touched_pairs: swap_info.clone(),
                         };
                         pending_txs.insert(tx_hash, pending_tx_info.clone());
-                        info!("[RESEARCH] New pending tx added: {:?}", tx_hash);
+                        info!("[RESEARCH] New pending tx added for appetizer: {:?}", tx_hash);
 
                         match appetizer(
                             &provider,
@@ -401,7 +404,9 @@ pub async fn run_research_sandwich_strategy(provider: Arc<Provider<Ws>>, event_s
                         .await
                         {
                             Err(e) => warn!("[RESEARCH] appetizer error: {e:?}"),
-                            _ => {}
+                            _ => {
+                                info!("Appetizer research passed")
+                            }
                         }
 
                         if promising_sandwiches.len() > 0 {

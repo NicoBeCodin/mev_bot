@@ -1,3 +1,8 @@
+use std::collections::HashSet;
+
+use ethers::types::Address;
+use once_cell::sync::Lazy;
+
 pub static PROJECT_NAME: &str = "sandooo";
 
 pub fn get_env(key: &str) -> String {
@@ -81,3 +86,37 @@ pub const USDC_POLYGON_BRIDGED: &str  = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84
 pub const USDC_POLYGON_NATIVE: &str   = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"; // USDC (native by Circle)
 pub const WMATIC: &str                = "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"; // Wrapped MATIC
 pub const MATIC_NATIVE: &str          = "0x0000000000000000000000000000000000001010"; // native MATIC pseudo-address (not ERC-20)
+pub const DAI_POLYGON: &str           = "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063";
+
+pub static DEX_ADDRS: Lazy<HashSet<Address>> = Lazy::new(|| {
+    [
+        // QuickSwap V2 (UniswapV2 fork)
+        "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff", // Router V2
+        "0x5757371414417b8C6CAad45bAeF941aBc7d3Ab32", // Factory V2
+        // SushiSwap (V2-style)
+        "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506", // Sushi Router
+        // Uniswap v3 (Polygon)
+        "0xE592427A0AEce92De3Edee1F18E0157C05861564", // SwapRouter
+        "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", // SwapRouter02
+        "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", // QuoterV2
+        "0x1095692A6237d83C6a72F3F5eFEdb9A670C49223", // UniversalRouter
+        // Balancer V2 (same vault addr on many chains)
+        "0xBA12222222228d8Ba445958a75a0704d566BF2C8", // Vault
+        // Curve router (RouterNG on Polygon)
+        "0x0DCDED3545D565bA3B19E683431381007245d983",
+        // 1inch Aggregation Router v5 (same across chains except zkSync)
+        "0x1111111254EEB25477B68fb85Ed929f73A960582",
+        // 0x Exchange Proxy (Exchange V4 / Settler entrypoint)
+        "0xDef1C0ded9bec7F1a1670819833240f027b25EfF",
+        // KyberSwap Aggregator (Polygon meta router labels)
+        "0x19319c9744e8de0205d43e4a3f5c5387a95fd171",
+        "0x6131b5fae19ea4f9d964eac0408e4408b66337b5",
+        // DODO V2 (Polygon proxies)
+        "0x45894C062E6f4E58B257e0826675355305dfef0d", // DODOV2Proxy
+        "0xfDDCA6ffCE24dF5bE3e8AaD32081822f86178048", // DSPProxy
+        "0x53eE28b9F0A6416857C1e7503032E27e80F52DA0", // RouteProxy
+    ]
+    .into_iter()
+    .map(|s| s.parse::<Address>().unwrap())
+    .collect()
+});
