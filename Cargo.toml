@@ -19,7 +19,7 @@ futures = "0.3.5"
 futures-util = "*"
 tokio = { version = "1.29.0", features = ["full"] }
 tokio-stream = { version = "0.1", features = ['sync'] }
-tokio-tungstenite = "*"
+tokio-tungstenite = { version = "0.21", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 async-trait = "0.1.74"
 
 ethers-core = "2.0"

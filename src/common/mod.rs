@@ -9,3 +9,4 @@ pub mod streams;
 pub mod tokens;
 pub mod utils;
 pub mod quickswap;
+pub mod fastlane;

@@ -10,6 +10,8 @@ use crate::common::evm::VictimTx;
 use crate::common::streams::NewBlock;
 use crate::common::utils::{is_weth, MainCurrency};
 use crate::sandwich::simulation::{BatchSandwich, PendingTxInfo, Sandwich, SwapDirection};
+use log::info;
+
 
 pub async fn appetizer(
     provider: &Arc<Provider<Ws>>,
@@ -33,6 +35,7 @@ pub async fn appetizer(
     };
 
     let swap_info = &pending_tx_info.touched_pairs;
+    info!("SwapInfo in appetizer: {:?}", swap_info);
 
     /*
     For now, we focus on the buys:
@@ -68,7 +71,7 @@ pub async fn appetizer(
         let batch_sandwich = BatchSandwich {
             sandwiches: vec![sandwich.clone()],
         };
-
+        println!("Sandwich: {:?}", batch_sandwich);
         let simulated_sandwich = batch_sandwich
             .simulate(
                 provider.clone(),
@@ -86,9 +89,11 @@ pub async fn appetizer(
             warn!("BatchSandwich.simulate error: {e:?}");
             continue;
         }
+        info!("Succesfully simulated sandwich");
         let simulated_sandwich = simulated_sandwich.unwrap();
         // profit should be greater than 0 to simulate/optimize any further
         if simulated_sandwich.profit <= 0 {
+            info!("Simulated_sandwich has 0 profit");
             continue;
         }
         let ceiling_amount_in = if is_weth(main_currency) {

@@ -1,3 +1,4 @@
+
 use ethers::{
     providers::{Middleware, Provider, Ws},
     types::*,
@@ -14,11 +15,21 @@ pub struct NewBlock {
     pub base_fee: U256,
     pub next_base_fee: U256,
 }
+#[derive(Default, Debug, Clone)]
+pub enum Mempool {
+    Fastlane,
+    Polygon,
+    #[default]
+    Ethereum,
+    Flashbot
+
+}
 
 #[derive(Debug, Clone)]
 pub struct NewPendingTx {
     pub added_block: Option<U64>,
     pub tx: Transaction,
+    pub origin: Mempool,
 }
 
 impl Default for NewPendingTx {
@@ -26,6 +37,7 @@ impl Default for NewPendingTx {
         Self {
             added_block: None,
             tx: Transaction::default(),
+            origin: Mempool::default()
         }
     }
 }
@@ -59,6 +71,7 @@ pub async fn stream_new_blocks(provider: Arc<Provider<Ws>>, event_sender: Sender
     }
 }
 
+
 pub async fn stream_pending_transactions(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
     let stream = provider.subscribe_pending_txs().await.unwrap();
     let mut stream = stream.transactions_unordered(256).fuse();
@@ -68,6 +81,7 @@ pub async fn stream_pending_transactions(provider: Arc<Provider<Ws>>, event_send
             Ok(tx) => match event_sender.send(Event::PendingTx(NewPendingTx {
                 added_block: None,
                 tx,
+                origin: Mempool::Polygon
             })) {
                 Ok(_) => {}
                 Err(_) => {}

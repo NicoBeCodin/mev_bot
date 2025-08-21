@@ -137,64 +137,68 @@ pub fn is_weth(token_address: H160) -> bool {
     token_address == to_h160(WETH)
 }
 
-pub fn is_main_currency(token_address: H160) -> bool {
-    let main_currencies = vec![to_h160(WETH), to_h160(USDT), to_h160(USDC)];
-    main_currencies.contains(&token_address)
-}
 
-#[derive(Debug, Clone)]
-pub enum MainCurrency {
-    WETH,
-    USDT,
-    USDC,
+//THis is for the Ethereum mainnet version
 
-    Default, // Pairs that aren't WETH/Stable pairs. Default to WETH for now
-}
 
-impl MainCurrency {
-    pub fn new(address: H160) -> Self {
-        if address == to_h160(WETH) {
-            MainCurrency::WETH
-        } else if address == to_h160(USDT) {
-            MainCurrency::USDT
-        } else if address == to_h160(USDC) {
-            MainCurrency::USDC
-        } else {
-            MainCurrency::Default
-        }
-    }
+// pub fn is_main_currency(token_address: H160) -> bool {
+//     let main_currencies = vec![to_h160(WETH), to_h160(USDT), to_h160(USDC)];
+//     main_currencies.contains(&token_address)
+// }
 
-    pub fn decimals(&self) -> u8 {
-        match self {
-            MainCurrency::WETH => WETH_DECIMALS,
-            MainCurrency::USDT => USDC_DECIMALS,
-            MainCurrency::USDC => USDC_DECIMALS,
-            MainCurrency::Default => WETH_DECIMALS,
-        }
-    }
+// #[derive(Debug, Clone)]
+// pub enum MainCurrency {
+//     WETH,
+//     USDT,
+//     USDC,
 
-    pub fn balance_slot(&self) -> i32 {
-        match self {
-            MainCurrency::WETH => WETH_BALANCE_SLOT,
-            MainCurrency::USDT => USDT_BALANCE_SLOT,
-            MainCurrency::USDC => USDC_BALANCE_SLOT,
-            MainCurrency::Default => WETH_BALANCE_SLOT,
-        }
-    }
+//     Default, // Pairs that aren't WETH/Stable pairs. Default to WETH for now
+// }
 
-    /*
-    We score the currencies by importance
-    WETH has the highest importance, and USDT, USDC in the following order
-    */
-    pub fn weight(&self) -> u8 {
-        match self {
-            MainCurrency::WETH => 3,
-            MainCurrency::USDT => 2,
-            MainCurrency::USDC => 1,
-            MainCurrency::Default => 3, // default is WETH
-        }
-    }
-}
+// impl MainCurrency {
+//     pub fn new(address: H160) -> Self {
+//         if address == to_h160(WETH) {
+//             MainCurrency::WETH
+//         } else if address == to_h160(USDT) {
+//             MainCurrency::USDT
+//         } else if address == to_h160(USDC) {
+//             MainCurrency::USDC
+//         } else {
+//             MainCurrency::Default
+//         }
+//     }
+
+//     pub fn decimals(&self) -> u8 {
+//         match self {
+//             MainCurrency::WETH => WETH_DECIMALS,
+//             MainCurrency::USDT => USDC_DECIMALS,
+//             MainCurrency::USDC => USDC_DECIMALS,
+//             MainCurrency::Default => WETH_DECIMALS,
+//         }
+//     }
+
+//     pub fn balance_slot(&self) -> i32 {
+//         match self {
+//             MainCurrency::WETH => WETH_BALANCE_SLOT,
+//             MainCurrency::USDT => USDT_BALANCE_SLOT,
+//             MainCurrency::USDC => USDC_BALANCE_SLOT,
+//             MainCurrency::Default => WETH_BALANCE_SLOT,
+//         }
+//     }
+
+//     /*
+//     We score the currencies by importance
+//     WETH has the highest importance, and USDT, USDC in the following order
+//     */
+//     pub fn weight(&self) -> u8 {
+//         match self {
+//             MainCurrency::WETH => 3,
+//             MainCurrency::USDT => 2,
+//             MainCurrency::USDC => 1,
+//             MainCurrency::Default => 3, // default is WETH
+//         }
+//     }
+// }
 
 pub fn return_main_and_target_currency(token0: H160, token1: H160) -> Option<(H160, H160)> {
     let token0_supported = is_main_currency(token0);
@@ -228,10 +232,6 @@ pub fn return_main_and_target_currency(token0: H160, token1: H160) -> Option<(H1
 
 
 // ---- helpers you likely already have ----
-#[inline]
-fn to_h160(s: &str) -> H160 {
-    s.parse::<H160>().expect("valid address")
-}
 
 #[inline]
 fn normalize_matic(addr: H160) -> H160 {

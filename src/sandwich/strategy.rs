@@ -13,7 +13,7 @@ use crate::common::constants::{Env, DEX_ADDRS};
 use crate::common::execution::Executor;
 use crate::common::pools::{load_all_pools, Pool};
 use crate::common::quickswap::QUICKSWAP_ROUTER_ADDR;
-use crate::common::streams::{Event, NewBlock, NewPendingTx};
+use crate::common::streams::{Event, Mempool, NewBlock, NewPendingTx};
 use crate::common::tokens::load_all_tokens;
 use crate::common::utils::calculate_next_block_base_fee;
 use crate::sandwich::appetizer::appetizer;
@@ -282,8 +282,8 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
         ),
     };
 
-    let alert = crate::common::alert::ResearchAlert::new();
-    let executor = crate::common::execution::ResearchExecutor::new(provider.clone());
+    let alert = Alert::new();
+    let executor = Executor::new_dummy(provider.clone());
 
     // In research mode, we don't need bot addresses or private keys
     let dummy_bot_address = H160::zero();
@@ -316,31 +316,41 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                     let tx_hash = pending_tx.tx.hash;
                     let already_received = pending_txs.contains_key(&tx_hash);
 
-                    let mut should_add = false;
+
 
                     if !already_received {
-                        let tx_receipt = provider.get_transaction_receipt(tx_hash).await;
-                        match tx_receipt {
-                            Ok(receipt) => match receipt {
-                                Some(_) => {
-                                    // returning a receipt means that the tx is confirmed
-                                    // should not be in pending_txs
-                                    info!("[RESEARCH] Confirmed tx removed: {:?}, latency issue", tx_hash);
-                                    pending_txs.remove(&tx_hash);
-                                }
-                                None => {
-                                    // info!("[RESEARCH] Pending tx: {:?} should be added", tx_hash);
-                                    should_add = true;
-                                }
-                            },
-                            _ => {}
+                        //Check values if from public mempool
+                        if matches!(pending_tx.origin, Mempool::Ethereum | Mempool::Polygon){
+                            let tx_receipt = provider.get_transaction_receipt(tx_hash).await;
+
+                            match tx_receipt {
+                                Ok(receipt) => match receipt {
+                                    Some(_) => {
+                                        // returning a receipt means that the tx is confirmed
+                                        // should not be in pending_txs
+                                        let added_block_number = receipt.unwrap().block_number.unwrap();
+                                        info!("[RESEARCH] Confirmed tx removed: {:?}, latency issue", tx_hash);
+                                        pending_tx.added_block = Some(added_block_number);
+                                        pending_txs.remove(&tx_hash);
+                                    }
+                                    None => {
+                                        // info!("[RESEARCH] Pending tx: {:?} should be added", tx_hash);
+                                        //This is 
+                                    }
+                                },
+                                _ => {}
+                            }
                         }
                     }
 
-                    let victim_gas_price = pending_tx.tx.gas_price.unwrap_or(U256::one());
-                    if victim_gas_price==U256::one(){
-                        info!("Probably failed getting tx gas price {:?}", pending_tx.tx.hash);
-                    }
+                    let victim_gas_price = pending_tx.tx.gas_price.unwrap_or_else(||{
+                        info!("Failed getting gas price");
+                        U256::one()
+                    });
+                    //
+                    // if victim_gas_price==U256::one(){    
+                    //     continue;
+                    // }
                     // info!("Victim gas price: {:?}", victim_gas_price);
 
                     //This is for etheureum mainnet
@@ -358,7 +368,7 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                     //     _ => {}
                     // }
                     
-                    should_add = is_pending_dex_tx(&pending_tx);
+                    let mut should_add = is_pending_dex_tx(&pending_tx);
                     if should_add {
                         info!("Pending DEX Tx: {:?}", pending_tx);
                     }
@@ -408,9 +418,9 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                                 info!("Appetizer research passed")
                             }
                         }
-
+                        println!("Researching main dish...");
                         if promising_sandwiches.len() > 0 {
-                            match crate::sandwich::main_dish::research_main_dish(
+                            match crate::sandwich::main_dish::main_dish_polygon(
                                 &provider,
                                 &alert,
                                 &executor,
@@ -421,12 +431,17 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                                 &promising_sandwiches,
                                 &mut simulated_bundle_ids,
                                 &pending_txs,
+                                false
                             )
                             .await
                             {
                                 Err(e) => warn!("[RESEARCH] research_main_dish error: {e:?}"),
-                                _ => {}
+                                _ => {
+                                    println!("Research main dish passed");
+                                }
                             }
+                        } else {
+                            info!("No promising sandwiches");
                         }
                     }
                 }

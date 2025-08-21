@@ -3,12 +3,14 @@ use ethers::prelude::*;
 use ethers::providers::{Middleware, Provider};
 use ethers::signers::{LocalWallet, Signer};
 use ethers::types::transaction::{eip2718::TypedTransaction, eip2930::AccessList};
+use ethers_core::rand::thread_rng;
 use ethers_flashbots::*;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use url::Url;
+use log::info;
 
 use crate::common::abi::Abi;
 use crate::common::constants::Env;
@@ -48,6 +50,39 @@ pub struct Executor {
 }
 
 impl Executor {
+     pub fn new_dummy(provider: Arc<Provider<Ws>>) -> Self {
+        info!("Initializing dummy Executor");
+
+        // Ephemeral wallets for testing
+        let mut rng = thread_rng();
+        let owner: LocalWallet = LocalWallet::new(&mut rng).with_chain_id(137u64);    // Polygon
+        let identity: LocalWallet = LocalWallet::new(&mut rng).with_chain_id(137u64); // Polygon
+
+        // Use owner's address as a placeholder bot address
+        let bot_address: H160 = owner.address();
+
+        // Empty ABI for now
+        let abi: Abi = Abi::new();
+
+        // Empty builder set (you can add test relays if desired)
+        let builder_urls: HashMap<String, Url> = HashMap::new();
+
+        // Dummy Flashbots middleware (keeps the client type consistent)
+        // It's okay if this endpoint isn't used in tests.
+        let relay_url = Url::parse("https://relay.flashbots.net").unwrap();
+        let fb = FlashbotsMiddleware::new(provider.clone(), relay_url, identity.clone());
+        let client = SignerMiddleware::new(fb, owner.clone());
+
+        Self {
+            provider,
+            abi,
+            owner,
+            identity,
+            bot_address,
+            builder_urls,
+            client,
+        }
+    }
     pub fn new(provider: Arc<Provider<Ws>>) -> Self {
         let env = Env::new();
         let abi = Abi::new();
