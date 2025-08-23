@@ -45,7 +45,12 @@ pub async fn appetizer(
     */
     for info in swap_info {
         match info.direction {
-            SwapDirection::Sell => continue,
+            SwapDirection::Sell => {
+                // info!("Selling");
+                continue
+
+            }
+                
             _ => {}
         }
 

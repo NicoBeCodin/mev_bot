@@ -28,3 +28,5 @@ Polygon has faster (2s) blocktimes
 
 # TODO
 - RPC Fetch for pending txs could be done better with more async calls
+- Use the OG method for getting quickswaps tx inside a contract
+

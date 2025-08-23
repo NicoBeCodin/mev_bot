@@ -43,6 +43,7 @@ abigen!(IUniswapV2Factory, r#"[
 abigen!(IUniswapV2Pair, r#"[
     function token0() external view returns (address)
     function token1() external view returns (address)
+    function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)
 ]"#);
 
 #[derive(Debug, Clone)]
@@ -119,6 +120,23 @@ pub enum QuickSwapAction {
     },
 }
 
+impl QuickSwapAction {
+    pub fn get_path(&self)->Vec<Address>{
+        match self {
+            QuickSwapAction::SwapExactTokensForTokens { path, .. }
+            | QuickSwapAction::SwapExactTokensForETH { path, .. }
+            | QuickSwapAction::SwapExactETHForTokens { path, .. }
+            | QuickSwapAction::SwapTokensForExactTokens { path, .. }
+            | QuickSwapAction::SwapTokensForExactETH { path, .. }
+            | QuickSwapAction::SwapETHForExactTokens { path, .. }
+            | QuickSwapAction::SwapExactTokensForTokensSupportingFeeOnTransferTokens { path, .. }
+            | QuickSwapAction::SwapExactTokensForETHSupportingFeeOnTransferTokens { path, .. }
+            | QuickSwapAction::SwapExactETHForTokensSupportingFeeOnTransferTokens { path, .. } => {
+                path.clone()
+            }
+        }
+    }
+}
 /// Decode a QuickSwap router call from a tx. Returns `None` if not a QS call or unknown selector.
 pub fn parse_quickswap_tx(tx: &Transaction) -> Option<QuickSwapAction> {
     if tx.to != Some(*QUICKSWAP_ROUTER_ADDR) {

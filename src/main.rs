@@ -4,8 +4,6 @@ use log::info;
 use std::sync::Arc;
 use tokio::sync::broadcast::{self, Sender};
 use tokio::task::JoinSet;
-
-
 use sandooo::common::constants::{Env, ResearchEnv};
 use sandooo::common::fastlane::{ stream_fastlane_opportunity_txs};
 use sandooo::common::streams::{stream_new_blocks, stream_pending_transactions, Event};
@@ -45,9 +43,9 @@ async fn main() -> Result<()> {
         
 
         set.spawn(stream_fastlane_opportunity_txs(event_sender.clone()));
+        set.spawn(stream_pending_transactions(provider.clone(),event_sender.clone()));
         // set.spawn(stream_new_blocks(provider.clone(), event_sender.clone()));
         info!("Streaming new blocks...");
-        // set.spawn(stream_pending_transactions(provider.clone(),event_sender.clone(),));
         info!("Streaming pending transactions...");
         set.spawn(run_research_sandwich_strategy_polygon(
             provider.clone(),

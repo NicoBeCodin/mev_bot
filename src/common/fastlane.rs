@@ -3,7 +3,7 @@ use anyhow::Result;
 use ethers::prelude::*;
 use futures::{StreamExt, SinkExt};
 use rlp::{DecoderError, Rlp, RlpStream};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::{sync::broadcast::Sender, time::sleep};
 use tokio_tungstenite::tungstenite::Message;
 use crate::common::streams::{Event, Mempool, NewPendingTx};
@@ -60,7 +60,7 @@ async fn subscribe_once(
                                     tx,
                                     origin: Mempool::Fastlane
                                 };
-                                println!("[FASTLANE] New tx for auction {:?}", new_pending_tx);
+                                // println!("[FASTLANE] New tx for auction {:?}", new_pending_tx);
                                 let _ = tx_events.send(Event::PendingTx(new_pending_tx));
                             }
                             Err(e) => {

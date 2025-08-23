@@ -1,10 +1,13 @@
 use bounded_vec_deque::BoundedVecDeque;
 use ethers::signers::{LocalWallet, Signer};
+use ethers::types::Address;
 use ethers::{
     providers::{Middleware, Provider, Ws},
     types::{BlockNumber, H160, H256, U256, U64},
 };
 use log::{info, warn};
+use std::fs;
+use tokio::sync::Mutex;
 use std::{collections::HashMap, str::FromStr, sync::Arc};
 use tokio::sync::broadcast::Sender;
 
@@ -14,11 +17,15 @@ use crate::common::execution::Executor;
 use crate::common::pools::{load_all_pools, Pool};
 use crate::common::quickswap::QUICKSWAP_ROUTER_ADDR;
 use crate::common::streams::{Event, Mempool, NewBlock, NewPendingTx};
+use crate::common::token_info::{TokenCache, TokenInfo};
 use crate::common::tokens::load_all_tokens;
 use crate::common::utils::calculate_next_block_base_fee;
 use crate::sandwich::appetizer::appetizer;
 use crate::sandwich::main_dish::main_dish;
-use crate::sandwich::simulation::{extract_swap_info, extract_swap_info_polygon, PendingTxInfo, Sandwich};
+use crate::sandwich::simulation::{
+    extract_swap_info, extract_swap_info_polygon, extract_swap_info_polygon_with_cache,
+    PendingTxInfo, Sandwich,
+};
 
 pub async fn run_sandwich_strategy(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
     let env = Env::new();
@@ -232,40 +239,57 @@ pub async fn run_sandwich_strategy(provider: Arc<Provider<Ws>>, event_sender: Se
 
 #[inline]
 pub fn is_pending_dex_tx(pending_tx: &NewPendingTx) -> bool {
-    let tx =&pending_tx.tx;
+    let tx = &pending_tx.tx;
     tx.block_number.is_none() && tx.to.map(|a| DEX_ADDRS.contains(&a)).unwrap_or(false)
 }
 
 /// Research-only version of the sandwich strategy that analyzes opportunities without executing them
-pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
+pub async fn run_research_sandwich_strategy_polygon(
+    provider: Arc<Provider<Ws>>,
+    event_sender: Sender<Event>,
+) {
     let env = crate::common::constants::ResearchEnv::new();
+    let token_cache_path = "tokens.json";
 
+    // Load the token cache from file at startup, or create an empty one.
+    let initial_cache: HashMap<Address, TokenInfo> = fs::read_to_string(token_cache_path)
+        .map(|data| serde_json::from_str(&data).unwrap_or_default())
+        .unwrap_or_default();
+
+    info!("Loaded {} tokens from cache.", initial_cache.len());
+
+    let token_cache: TokenCache = Arc::new(Mutex::new(initial_cache));
+
+    //Pools to have best option for abckrun
     let (pools, prev_pool_id) = load_all_pools(env.wss_url.clone(), 100000000, 50000)
         .await
         .unwrap();
 
     let block_number = provider.get_block_number().await.unwrap();
-    let tokens_map = load_all_tokens(&provider, block_number, &pools, prev_pool_id)
-        .await
-        .unwrap();
-    info!("[RESEARCH] Tokens map count: {:?}", tokens_map.len());
+    // let tokens_map = load_all_tokens(&provider, block_number, &pools, prev_pool_id)
+    //     .await
+    //     .unwrap();
+    // info!("[RESEARCH] Tokens map count: {:?}", tokens_map.len());
 
     // filter pools that don't have both token0 / token1 info
-    let pools_vec: Vec<Pool> = pools
-        .into_iter()
-        .filter(|p| {
-            let token0_exists = tokens_map.contains_key(&p.token0);
-            let token1_exists = tokens_map.contains_key(&p.token1);
-            token0_exists && token1_exists
-        })
-        .collect();
-    info!("[RESEARCH] Filtered pools by tokens count: {:?}", pools_vec.len());
+    // let pools_vec: Vec<Pool> = pools
+    //     .into_iter()
+    //     .filter(|p| {
+    //         let token0_exists = tokens_map.contains_key(&p.token0);
+    //         let token1_exists = tokens_map.contains_key(&p.token1);
+    //         token0_exists && token1_exists
+    //     })
+    //     .collect();
+    // info!(
+    //     "[RESEARCH] Filtered pools by tokens count: {:?}",
+    //     pools_vec.len()
+    // );
 
-    let pools_map: HashMap<H160, Pool> = pools_vec
-        .clone()
-        .into_iter()
-        .map(|p| (p.address, p))
-        .collect();
+    // let pools_map: HashMap<H160, Pool> = pools_vec
+    //     .clone()
+    //     .into_iter()
+    //     .map(|p| (p.address, p))
+    //     .collect();
 
     let block = provider
         .get_block(BlockNumber::Latest)
@@ -316,39 +340,40 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                     let tx_hash = pending_tx.tx.hash;
                     let already_received = pending_txs.contains_key(&tx_hash);
 
-
-
                     if !already_received {
                         //Check values if from public mempool
-                        if matches!(pending_tx.origin, Mempool::Ethereum | Mempool::Polygon){
+                        if matches!(pending_tx.origin, Mempool::Ethereum | Mempool::Polygon) {
                             let tx_receipt = provider.get_transaction_receipt(tx_hash).await;
 
                             match tx_receipt {
-                                Ok(receipt) => match receipt {
-                                    Some(_) => {
-                                        // returning a receipt means that the tx is confirmed
-                                        // should not be in pending_txs
-                                        let added_block_number = receipt.unwrap().block_number.unwrap();
-                                        info!("[RESEARCH] Confirmed tx removed: {:?}, latency issue", tx_hash);
-                                        pending_tx.added_block = Some(added_block_number);
-                                        pending_txs.remove(&tx_hash);
+                                Ok(receipt) => {
+                                    match receipt {
+                                        Some(_) => {
+                                            // returning a receipt means that the tx is confirmed
+                                            // should not be in pending_txs
+                                            let added_block_number =
+                                                receipt.unwrap().block_number.unwrap();
+                                            info!("[RESEARCH] Confirmed tx removed: {:?}, latency issue", tx_hash);
+                                            pending_tx.added_block = Some(added_block_number);
+                                            pending_txs.remove(&tx_hash);
+                                        }
+                                        None => {
+                                            // info!("[RESEARCH] Pending tx: {:?} should be added", tx_hash);
+                                            //This is
+                                        }
                                     }
-                                    None => {
-                                        // info!("[RESEARCH] Pending tx: {:?} should be added", tx_hash);
-                                        //This is 
-                                    }
-                                },
+                                }
                                 _ => {}
                             }
                         }
                     }
 
-                    let victim_gas_price = pending_tx.tx.gas_price.unwrap_or_else(||{
+                    let victim_gas_price = pending_tx.tx.gas_price.unwrap_or_else(|| {
                         info!("Failed getting gas price");
                         U256::one()
                     });
                     //
-                    // if victim_gas_price==U256::one(){    
+                    // if victim_gas_price==U256::one(){
                     //     continue;
                     // }
                     // info!("Victim gas price: {:?}", victim_gas_price);
@@ -367,31 +392,40 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                     //     }
                     //     _ => {}
                     // }
-                    
-                    let mut should_add = is_pending_dex_tx(&pending_tx);
-                    if should_add {
-                        info!("Pending DEX Tx: {:?}", pending_tx);
-                    }
-                    let swap_info = if should_add  && pending_tx.tx.to == Some(*QUICKSWAP_ROUTER_ADDR){
 
-                        match extract_swap_info_polygon(&provider, &new_block, &pending_tx, &pools_map)
-                            .await
+                    // info!("Tx contract interaction: {:?}", pending_tx.tx.to);
+
+                    let swap_info = if is_pending_dex_tx(&pending_tx)
+                        && pending_tx.tx.to == Some(*QUICKSWAP_ROUTER_ADDR)
+                    {
+                        //Removed the pools argument
+                        match extract_swap_info_polygon_with_cache(
+                            &provider,
+                            &new_block,
+                            &pending_tx,
+                            
+                            &token_cache,
+                        )
+                        .await
                         {
-                            Ok(swap_info) =>{
-                                if swap_info.len() !=0{
-                                    info!("SwapInfo gotten succesfully");
+                            Ok(swap_info) => {
+                                if swap_info.len() != 0 {
+                                    // info!("SwapInfo gotten succesfully");
                                     info!("{:?}", swap_info);
-
                                 }
                                 swap_info
-                            } 
+                            }
                             Err(e) => {
                                 warn!("[RESEARCH] extract_swap_info_polygon error: {e:?}");
                                 Vec::new()
                             }
                         }
                     } else {
-                        Vec::new()
+                        //We can skp this case
+
+                        continue;
+
+                        // Vec::new()
                     };
 
                     if swap_info.len() > 0 {
@@ -401,8 +435,12 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                             touched_pairs: swap_info.clone(),
                         };
                         pending_txs.insert(tx_hash, pending_tx_info.clone());
-                        info!("[RESEARCH] New pending tx added for appetizer: {:?}", tx_hash);
+                        info!(
+                            "[RESEARCH] New pending tx added for appetizer: {:?}",
+                            tx_hash
+                        );
 
+                        //If the direction is sell, it skips and continues, why most sandwches aren't profitable
                         match appetizer(
                             &provider,
                             &new_block,
@@ -431,7 +469,7 @@ pub async fn run_research_sandwich_strategy_polygon(provider: Arc<Provider<Ws>>,
                                 &promising_sandwiches,
                                 &mut simulated_bundle_ids,
                                 &pending_txs,
-                                false
+                                false,
                             )
                             .await
                             {

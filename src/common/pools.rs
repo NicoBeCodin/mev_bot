@@ -21,12 +21,14 @@ use std::{
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum DexVariant {
     UniswapV2, // 2
+    SushiSwapV2,
 }
 
 impl DexVariant {
     pub fn num(&self) -> u8 {
         match self {
             DexVariant::UniswapV2 => 2,
+            DexVariant::SushiSwapV2=>2,
         }
     }
 }
@@ -130,6 +132,7 @@ pub async fn load_all_pools(
     let mut pools = Vec::new();
 
     let mut v2_pool_cnt = 0;
+    
 
     if file_exists {
         let mut reader = csv::Reader::from_path(file_path)?;
@@ -139,6 +142,7 @@ pub async fn load_all_pools(
             let pool = Pool::from(row);
             match pool.version {
                 DexVariant::UniswapV2 => v2_pool_cnt += 1,
+                DexVariant::SushiSwapV2=> v2_pool_cnt += 1
             }
             pools.push(pool);
         }
