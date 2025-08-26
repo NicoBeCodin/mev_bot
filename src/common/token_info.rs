@@ -2,6 +2,8 @@ use ethers::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
+use ethers::prelude::abi::AbiEncode;
+use futures::future::join_all;
 
 // Structure to hold all necessary token information.
 // Deriving Serialize/Deserialize allows easy conversion to/from JSON.
@@ -17,10 +19,7 @@ pub struct TokenInfo {
 // A thread-safe, shared cache for our token metadata.
 pub type TokenCache = Arc<Mutex<HashMap<Address, TokenInfo>>>;
 
-use anyhow::Result;
-use ethers::prelude::abi::AbiEncode;
-use std::fs;
-use log::{info, warn};
+
 
 // ERC20 ABI fragments needed for the calls.
 abigen!(
@@ -35,17 +34,8 @@ abigen!(
 /// Checks a list of token addresses against the cache. For any new tokens,
 /// it fetches their metadata from the blockchain and updates both the in-memory
 /// cache and the `tokens.json` file.
-pub async fn ensure_tokens_are_cached(
-    provider: &Arc<Provider<Ws>>,
-    token_addresses: &[Address],
-    token_cache: &TokenCache,
-    network_name: &str,
-    cache_path: &str,
-) -> anyhow::Result<()> {
-    use futures::future::join_all;
-    info!("Addresses will check if cached: {:?}", token_addresses);
-    // Helper: skip non-ERC20 “addresses”
-    fn is_erc20_like(addr: &Address) -> bool {
+
+fn is_erc20_like(addr: &Address) -> bool {
         if addr.is_zero() { return false; }
         // Polygon native MATIC pseudo-address
         if format!("{addr:?}").to_lowercase() == "0x0000000000000000000000000000000000001010" { return false; }
@@ -54,6 +44,16 @@ pub async fn ensure_tokens_are_cached(
         if s == "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" { return false; }
         true
     }
+
+pub async fn ensure_tokens_are_cached(
+    provider: &Arc<Provider<Ws>>,
+    token_addresses: &[Address],
+    token_cache: &TokenCache,
+    network_name: &str,
+    cache_path: &str,
+) -> anyhow::Result<()> {
+    // Helper: skip non-ERC20 “addresses”
+    
 
     let mut cache = token_cache.lock().await;
 

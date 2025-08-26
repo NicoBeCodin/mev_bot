@@ -7,9 +7,9 @@ use ethers::{
 };
 use log::{info, warn};
 use std::fs;
-use tokio::sync::Mutex;
 use std::{collections::HashMap, str::FromStr, sync::Arc};
 use tokio::sync::broadcast::Sender;
+use tokio::sync::Mutex;
 
 use crate::common::alert::Alert;
 use crate::common::constants::{Env, DEX_ADDRS};
@@ -23,8 +23,7 @@ use crate::common::utils::calculate_next_block_base_fee;
 use crate::sandwich::appetizer::appetizer;
 use crate::sandwich::main_dish::main_dish;
 use crate::sandwich::simulation::{
-    extract_swap_info, extract_swap_info_polygon, extract_swap_info_polygon_with_cache,
-    PendingTxInfo, Sandwich,
+    extract_swap_info, extract_swap_info_polygon_with_cache, PendingTxInfo, Sandwich,
 };
 
 pub async fn run_sandwich_strategy(provider: Arc<Provider<Ws>>, event_sender: Sender<Event>) {
@@ -372,60 +371,33 @@ pub async fn run_research_sandwich_strategy_polygon(
                         info!("Failed getting gas price");
                         U256::one()
                     });
-                    //
-                    // if victim_gas_price==U256::one(){
-                    //     continue;
-                    // }
-                    // info!("Victim gas price: {:?}", victim_gas_price);
 
-                    //This is for etheureum mainnet
-                    // match pending_tx.tx.transaction_type {
-                    //     Some(tx_type) => {
-                    //         if tx_type == U64::zero() {
-                    //             victim_gas_price = pending_tx.tx.gas_price.unwrap_or_default();
-                    //             should_add = victim_gas_price >= new_block.base_fee;
-                    //         } else if tx_type == U64::from(2) {
-                    //             victim_gas_price =
-                    //                 pending_tx.tx.max_fee_per_gas.unwrap_or_default();
-                    //             should_add = victim_gas_price >= new_block.base_fee;
-                    //         }
-                    //     }
-                    //     _ => {}
-                    // }
-
-                    // info!("Tx contract interaction: {:?}", pending_tx.tx.to);
-
-                    let swap_info = if is_pending_dex_tx(&pending_tx)
-                        && pending_tx.tx.to == Some(*QUICKSWAP_ROUTER_ADDR)
+                    if !(is_pending_dex_tx(&pending_tx)
+                        && pending_tx.tx.to == Some(*QUICKSWAP_ROUTER_ADDR))
                     {
-                        //Removed the pools argument
-                        match extract_swap_info_polygon_with_cache(
-                            &provider,
-                            &new_block,
-                            &pending_tx,
-                            
-                            &token_cache,
-                        )
-                        .await
-                        {
-                            Ok(swap_info) => {
-                                if swap_info.len() != 0 {
-                                    // info!("SwapInfo gotten succesfully");
-                                    info!("{:?}", swap_info);
-                                }
-                                swap_info
-                            }
-                            Err(e) => {
-                                warn!("[RESEARCH] extract_swap_info_polygon error: {e:?}");
-                                Vec::new()
-                            }
-                        }
-                    } else {
-                        //We can skp this case
-
                         continue;
+                    }
 
-                        // Vec::new()
+                    //Removed the pools argument
+                    let swap_info =match extract_swap_info_polygon_with_cache(
+                        &provider,
+                        &new_block,
+                        &pending_tx,
+                        &token_cache,
+                    )
+                    .await
+                    {
+                        Ok(swap_info) => {
+                            if swap_info.len() != 0 {
+                                // info!("SwapInfo gotten succesfully");
+                                info!("{:?}", swap_info);
+                            }
+                            swap_info
+                        }
+                        Err(e) => {
+                            warn!("[RESEARCH] extract_swap_info_polygon error: {e:?}");
+                            continue;
+                        }
                     };
 
                     if swap_info.len() > 0 {

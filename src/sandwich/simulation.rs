@@ -1,11 +1,11 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use eth_encode_packed::ethabi::ethereum_types::{H160 as eH160, U256 as eU256};
 use eth_encode_packed::{SolidityDataType, TakeLastXBytes};
 use ethers::abi::ParamType;
 use ethers::prelude::*;
 use ethers::providers::{Provider, Ws};
 use ethers::types::{transaction::eip2930::AccessList, Bytes, H160, H256, I256, U256, U64};
-use ethers::utils::{format_units, parse_units};
+use ethers::utils::{format_units, hex, parse_units};
 use log::info;
 use revm::primitives::{Bytecode, U256 as rU256};
 use std::ops::Div;
@@ -19,7 +19,9 @@ use crate::common::evm::{EvmSimulator, Tx, VictimTx};
 use crate::common::pools::Pool;
 use crate::common::quickswap::*;
 use crate::common::streams::{NewBlock, NewPendingTx};
-use crate::common::token_info::{ensure_tokens_are_cached, get_token_info_from_cache, TokenCache};
+use crate::common::token_info::{
+    ensure_tokens_are_cached, get_token_info_from_cache, TokenCache, TokenInfo,
+};
 use crate::common::utils::{
     create_new_wallet, is_weth, return_main_and_target_currency, MainCurrency,
 };
@@ -46,6 +48,10 @@ pub struct SwapInfo {
     pub token0_is_main: bool,
     pub direction: SwapDirection,
 }
+
+
+
+
 
 #[derive(Debug, Clone)]
 pub struct Sandwich {
@@ -147,54 +153,7 @@ fn choose_main_vs_target_polygon(t0: Address, t1: Address) -> Option<(Address, A
     }
 }
 
-// -------- CFMM math (997/1000 fee) --------
-#[inline]
-pub fn get_v2_amount_in(amount_out: U256, reserve_in: U256, reserve_out: U256) -> U256 {
-    if amount_out.is_zero() || amount_out >= reserve_out {
-        return U256::max_value();
-    }
-    // ceil( reserve_in * amount_out * 1000 / ( (reserve_out - amount_out) * 997 ) )
-    let num = reserve_in
-        .saturating_mul(amount_out)
-        .saturating_mul(U256::from(1000u64));
-    let den = (reserve_out - amount_out).saturating_mul(U256::from(997u64));
-    // +1 rounding (UniswapV2 router does this)
-    num.checked_div(den).unwrap_or_default() + U256::one()
-}
 
-// One hop quote details (for debugging/printing)
-#[derive(Debug, Clone)]
-struct HopQuote {
-    pair: Address,
-    reserve_in: U256,
-    reserve_out: U256,
-    amount_in: U256,
-    amount_out: U256,
-}
-
-// Quick token metadata for Polygon majors you already use
-#[inline]
-fn token_symbol_decimals(a: Address) -> (&'static str, u8) {
-    let wm = WMATIC.parse::<Address>().ok();
-    let usdc_e = USDC_POLYGON_BRIDGED.parse::<Address>().ok();
-    let usdc = USDC_POLYGON_NATIVE.parse::<Address>().ok();
-    let usdt = USDT_POLYGON.parse::<Address>().ok();
-    let dai = DAI_POLYGON.parse::<Address>().ok();
-    match Some(a) {
-        x if x == wm => ("WMATIC", 18),
-        x if x == usdc_e => ("USDC.e", 6),
-        x if x == usdc => ("USDC", 6),
-        x if x == usdt => ("USDT", 6),
-        x if x == dai => ("DAI", 18),
-        _ => ("TKN", 18),
-    }
-}
-
-#[inline]
-fn short(addr: &Address) -> String {
-    let s = format!("{addr:?}");
-    format!("{}…{}", &s[0..8], &s[s.len() - 6..])
-}
 
 #[inline]
 fn human(amount: U256, decimals: u8) -> String {
@@ -205,300 +164,70 @@ fn human(amount: U256, decimals: u8) -> String {
     }
 }
 
-fn format_quote_summary(kind: &str, path: &[Address], total_in: U256, total_out: U256) -> String {
-    let src = path.first().copied().unwrap_or_default();
-    let dst = path.last().copied().unwrap_or_default();
-    let (sym_in, dec_in) = token_symbol_decimals(src);
-    let (sym_out, dec_out) = token_symbol_decimals(dst);
 
-    let human_in = human(total_in, dec_in);
-    let human_out = human(total_out, dec_out);
-    let hops = path
-        .iter()
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>()
-        .join(" -> ");
-
-    format!("{kind} quote: {human_in} {sym_in} → {human_out} {sym_out}  |  path=[{hops}]")
+#[inline]
+fn pow10_u256(n: u8) -> U256 {
+    let ten = U256::from(10u8);
+    let mut v = U256::one();
+    for _ in 0..n { v = v * ten; }
+    v
 }
 
-// Optional: print each hop reserves/amounts (enable if you want verbose logs)
-fn format_hops(hops: &[HopQuote]) -> String {
-    let mut lines = Vec::with_capacity(hops.len());
-    for (i, h) in hops.iter().enumerate() {
-        lines.push(format!(
-            "  hop#{i}: pair={} in={} out={}  reserves(in/out)=({}, {})",
-            short(&h.pair),
-            h.amount_in,
-            h.amount_out,
-            h.reserve_in,
-            h.reserve_out
-        ));
-    }
-    lines.join("\n")
+/// Price OUT/IN, scaled to 1e18, normalized by decimals:
+/// scaled = (amount_out * 10^dec_in * 1e18) / (amount_in * 10^dec_out)
+#[inline]
+fn normalized_price_1e18(amount_out: U256, amount_in: U256, dec_out: u8, dec_in: u8) -> U256 {
+    if amount_in.is_zero() { return U256::zero(); }
+    let scale_1e18 = pow10_u256(18);
+    let mul = pow10_u256(dec_in);
+    let div = pow10_u256(dec_out);
+    amount_out
+        .saturating_mul(mul)
+        .saturating_mul(scale_1e18)
+        .checked_div(amount_in.saturating_mul(div))
+        .unwrap_or_default()
 }
 
-// Quote exact-in across the full path
-async fn quote_v2_exact_in(
-    provider: &Arc<Provider<Ws>>,
-    path: &[Address],
-) -> anyhow::Result<(U256, Vec<HopQuote>)> {
-    let factory = IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
-    let mut amount = match path.len() {
-        0 | 1 => return Ok((U256::zero(), vec![])),
-        _ => U256::zero(), // caller should set amount before using return value
-    };
-    let mut hops: Vec<HopQuote> = Vec::with_capacity(path.len().saturating_sub(1));
-    // NOTE: the caller sets `amount` (first hop input) before using this utility.
-    Ok((amount, hops))
+/// Spot OUT/IN, scaled to 1e18:
+#[inline]
+fn normalized_spot_1e18(reserve_in: U256, reserve_out: U256, dec_out: u8, dec_in: u8) -> U256 {
+    if reserve_in.is_zero() { return U256::zero(); }
+    normalized_price_1e18(reserve_out, reserve_in, dec_out, dec_in)
 }
 
-// Same as above but actually computes using a supplied starting amount
-async fn quote_v2_exact_in_with_amount(
-    provider: &Arc<Provider<Ws>>,
-    path: &[Address],
-    mut amount_in: U256,
-) -> anyhow::Result<(U256, Vec<HopQuote>)> {
-    let factory =
-        crate::common::quickswap::IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
-    let mut hops: Vec<HopQuote> = Vec::with_capacity(path.len().saturating_sub(1));
-    for w in path.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let pair_addr: Address = factory.get_pair(a, b).call().await?;
-        if pair_addr.is_zero() {
-            anyhow::bail!("no pair for hop {:?}->{:?}", a, b);
-        }
-        let pair = crate::common::quickswap::IUniswapV2Pair::new(pair_addr, provider.clone());
-        let token0: Address = pair.token_0().call().await?;
-        let (r0, r1, _): (u128, u128, u32) = pair.get_reserves().call().await?;
-        let (reserve_in, reserve_out) = if a == token0 {
-            (U256::from(r0), U256::from(r1))
-        } else {
-            (U256::from(r1), U256::from(r0))
-        };
-        let out = get_v2_amount_out(amount_in, reserve_in, reserve_out);
-        hops.push(HopQuote {
-            pair: pair_addr,
-            reserve_in,
-            reserve_out,
-            amount_in,
-            amount_out: out,
-        });
-        amount_in = out;
-    }
-    Ok((amount_in, hops))
+/// Decimals-aware price impact in percent.
+#[inline]
+fn price_impact_percent_norm(
+    amount_in: U256,
+    amount_out: U256,
+    reserve_in: U256,
+    reserve_out: U256,
+    dec_out: u8,
+    dec_in: u8,
+) -> f64 {
+    if amount_in.is_zero() || reserve_in.is_zero() { return 0.0; }
+    let spot  = normalized_spot_1e18(reserve_in, reserve_out, dec_out, dec_in);
+    let exec  = normalized_price_1e18(amount_out, amount_in, dec_out, dec_in);
+    if spot.is_zero() || exec >= spot { return 0.0; }
+    let bps = (spot - exec).saturating_mul(U256::from(10_000u64)) / spot;
+    (bps.as_u128() as f64) / 100.0
 }
 
-// Quote exact-out across the full path (walk backwards)
-async fn quote_v2_exact_out(
-    provider: &Arc<Provider<Ws>>,
-    path: &[Address],
-    mut desired_out: U256,
-) -> anyhow::Result<(U256, Vec<HopQuote>)> {
-    let factory = IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
-    let mut rev_hops: Vec<HopQuote> = Vec::with_capacity(path.len().saturating_sub(1));
-    // Work from tail to head
-    for w in path.windows(2).rev() {
-        let (a, b) = (w[0], w[1]); // we need pair(a,b), but we're computing required_in for this hop
-        let pair_addr: Address = factory.get_pair(a, b).call().await?;
-        if pair_addr.is_zero() {
-            anyhow::bail!("no pair for hop {:?}->{:?}", a, b);
-        }
-        let pair = IUniswapV2Pair::new(pair_addr, provider.clone());
-        let token0: Address = pair.token_0().call().await?;
-        let (r0, r1, _): (u128, u128, u32) = pair.get_reserves().call().await?;
-        let (reserve_in, reserve_out) = if a == token0 {
-            (U256::from(r0), U256::from(r1))
-        } else {
-            (U256::from(r1), U256::from(r0))
-        };
-        let req_in = get_v2_amount_in(desired_out, reserve_in, reserve_out);
-        // For printing, store this hop’s forward amounts (in/out for a->b)
-        rev_hops.push(HopQuote {
-            pair: pair_addr,
-            reserve_in,
-            reserve_out,
-            amount_in: req_in,
-            amount_out: desired_out,
-        });
-        desired_out = req_in; // becomes the next (previous hop) desired_out
+
+/// Compute required input for exact-out (Uniswap V2 math, 0.30% fee)
+#[inline]
+fn v2_amount_in_for_exact_out(amount_out: U256, reserve_in: U256, reserve_out: U256) -> U256 {
+    if amount_out.is_zero() || amount_out >= reserve_out {
+        return U256::max_value();
     }
-    rev_hops.reverse();
-    Ok((desired_out, rev_hops))
+    let num = reserve_in
+        .saturating_mul(amount_out)
+        .saturating_mul(U256::from(1000u64));
+    let den = (reserve_out - amount_out).saturating_mul(U256::from(997u64));
+    num.checked_div(den).unwrap_or_default() + U256::one() // +1 (router rounding up)
 }
 
-pub fn pretty_print_swap_info(info: &SwapInfo) -> String {
-    let (sym_main, _) = token_symbol_decimals(info.main_currency);
-    let (sym_tgt, _) = token_symbol_decimals(info.target_token);
-    let dir = match info.direction {
-        SwapDirection::Buy => "BUY",
-        SwapDirection::Sell => "SELL",
-    };
-    format!(
-        "tx={} | pair={} | {} {} ↔ {} | ver=v{} | token0_is_main={}",
-        short(&info.tx_hash.into()),
-        short(&info.target_pair),
-        dir,
-        sym_main,
-        sym_tgt,
-        info.version,
-        info.token0_is_main
-    )
-}
 
-/// Decode pending QuickSwap router tx and produce one SwapInfo per hop in `path`.
-pub async fn extract_swap_info_polygon(
-    provider: &Arc<Provider<Ws>>,
-    _new_block: &NewBlock,
-    pending_tx: &NewPendingTx,
-    pools_map: &HashMap<H160, Pool>,
-) -> anyhow::Result<Vec<SwapInfo>> {
-    let mut out = Vec::new();
-    let tx = &pending_tx.tx;
-
-    // Only QuickSwap router *pending* transactions
-    if tx.block_number.is_some() || tx.to != Some(*QUICKSWAP_ROUTER_ADDR) {
-        return Ok(out);
-    }
-
-    // Decode router calldata using your existing helper
-    let Some(action) = parse_quickswap_tx(tx) else {
-        return Ok(out);
-    };
-    info!("QuickSwapAction: {:?}", action);
-
-    // Pull the path out of the action
-    let path: Vec<Address> = match &action {
-        QuickSwapAction::SwapExactTokensForTokens { path, .. }
-        | QuickSwapAction::SwapExactTokensForETH { path, .. }
-        | QuickSwapAction::SwapExactETHForTokens { path, .. }
-        | QuickSwapAction::SwapTokensForExactTokens { path, .. }
-        | QuickSwapAction::SwapTokensForExactETH { path, .. }
-        | QuickSwapAction::SwapETHForExactTokens { path, .. }
-        | QuickSwapAction::SwapExactTokensForTokensSupportingFeeOnTransferTokens { path, .. }
-        | QuickSwapAction::SwapExactTokensForETHSupportingFeeOnTransferTokens { path, .. }
-        | QuickSwapAction::SwapExactETHForTokensSupportingFeeOnTransferTokens { path, .. } => {
-            path.clone()
-        }
-    };
-
-    // One-shot, full-path quote (logs once per tx)
-    match &action {
-        // ---- exact-in (including fee-on-transfer variants) ----
-        QuickSwapAction::SwapExactTokensForTokens { amount_in, .. }
-        | QuickSwapAction::SwapExactTokensForETH { amount_in, .. }
-        | QuickSwapAction::SwapExactETHForTokens { amount_in, .. }
-        | QuickSwapAction::SwapExactTokensForTokensSupportingFeeOnTransferTokens {
-            amount_in,
-            ..
-        }
-        | QuickSwapAction::SwapExactTokensForETHSupportingFeeOnTransferTokens {
-            amount_in, ..
-        }
-        | QuickSwapAction::SwapExactETHForTokensSupportingFeeOnTransferTokens {
-            amount_in, ..
-        } => {
-            if path.len() >= 2 {
-                if let Ok((out_final, hops)) =
-                    quote_v2_exact_in_with_amount(provider, &path, *amount_in).await
-                {
-                    info!(
-                        "{}",
-                        format_quote_summary("Exact-in", &path, *amount_in, out_final)
-                    );
-                    // If you want verbose per-hop details, uncomment:
-                    // info!("\n{}", format_hops(&hops));
-                }
-            }
-        }
-
-        // ---- exact-out ----
-        QuickSwapAction::SwapTokensForExactTokens { amount_out, .. }
-        | QuickSwapAction::SwapTokensForExactETH { amount_out, .. }
-        | QuickSwapAction::SwapETHForExactTokens { amount_out, .. } => {
-            if path.len() >= 2 {
-                if let Ok((in_needed, hops)) =
-                    quote_v2_exact_out(provider, &path, *amount_out).await
-                {
-                    info!(
-                        "{}",
-                        format_quote_summary("Exact-out", &path, in_needed, *amount_out)
-                    );
-                    // info!("\n{}", format_hops(&hops));
-                }
-            }
-        }
-    }
-
-    if path.len() < 2 {
-        return Ok(out);
-    }
-
-    // Prepare factory
-    let factory = IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
-
-    // For each hop A -> B, resolve pair & build SwapInfo
-    for w in path.windows(2) {
-        let a = w[0];
-        let b = w[1];
-
-        // Resolve pair address via factory
-        let pair_addr: Address = factory.get_pair(a, b).call().await?;
-        if pair_addr.is_zero() {
-            // Tx might revert; still continue to next hop
-            log::debug!("getPair({:?},{:?}) returned 0x0; skipping hop", a, b);
-            continue;
-        }
-
-        // Get token0/token1 (prefer pools_map)
-        let (token0, token1) = if let Some(pool) = pools_map.get(&pair_addr) {
-            (pool.token0.into(), pool.token1.into())
-        } else {
-            let pair = IUniswapV2Pair::new(pair_addr, provider.clone());
-            let token0: Address = pair.token_0().call().await?;
-            let token1: Address = pair.token_1().call().await?;
-            (token0, token1)
-        };
-
-        // Choose main vs target (now includes DAI; doesn’t drop alt–alt)
-        let Some((main_currency, target_token, token0_is_main)) =
-            choose_main_vs_target_polygon(token0, token1)
-        else {
-            // Shouldn’t happen with the defaulting above, but keep a guard
-            log::debug!("could not classify main/target for pair {:?}", pair_addr);
-            continue;
-        };
-
-        // Derive direction from hop orientation:
-        // if input token (a) is token0, it’s “zero-for-one” (token0 -> token1)
-        let zero_for_one = a == token0;
-        let direction = if token0_is_main {
-            if zero_for_one {
-                SwapDirection::Buy
-            } else {
-                SwapDirection::Sell
-            }
-        } else {
-            if zero_for_one {
-                SwapDirection::Sell
-            } else {
-                SwapDirection::Buy
-            }
-        };
-
-        out.push(SwapInfo {
-            tx_hash: tx.hash,
-            target_pair: pair_addr,
-            main_currency,
-            target_token,
-            version: 2,
-            token0_is_main,
-            direction,
-        });
-    }
-
-    Ok(out)
-}
 
 //We removed the pools argument from the orignal
 pub async fn extract_swap_info_polygon_with_cache(
@@ -506,7 +235,7 @@ pub async fn extract_swap_info_polygon_with_cache(
     _new_block: &NewBlock,
     pending_tx: &NewPendingTx,
     token_cache: &TokenCache,
-) -> anyhow::Result<Vec<SwapInfo>> {
+) -> Result<Vec<SwapInfo>> {
     let mut out = Vec::new();
     let tx = &pending_tx.tx;
 
@@ -521,7 +250,6 @@ pub async fn extract_swap_info_polygon_with_cache(
     };
     info!("-----------------------------------------------------------------");
     info!("[NEW TX] Hash: {:?}, Action: {:?}", tx.hash, action);
-
 
     let path_to_cache = action.get_path();
 
@@ -538,7 +266,7 @@ pub async fn extract_swap_info_polygon_with_cache(
     let cache_guard = token_cache.lock().await;
 
     // Extract path and initial amounts from the decoded action
-    let (path, initial_amount_in, amount_out_min, amount_in_max) = match &action {
+    let (_, initial_amount_in, amount_out_min, amount_in_max) = match &action {
         QuickSwapAction::SwapExactTokensForTokens {
             amount_in,
             amount_out_min,
@@ -574,40 +302,196 @@ pub async fn extract_swap_info_polygon_with_cache(
         // Add other variants if needed, mapping their respective amount fields
         _ => (vec![], None, None, None),
     };
-    
 
-    if path.len() < 2 {
-        eprintln!("Path is too short : <2");
-        return Ok(out);
+    if path_to_cache.len()==0 {
+        return Err(anyhow!("Path too short"));
     }
 
-    // --- LOG OVERALL TRANSACTION QUOTE ---
-    // This part shows the high-level summary you already had.
-    if let Some(amount_in) = initial_amount_in {
-        if let Ok((final_out, _)) = quote_v2_exact_in_with_amount(provider, &path, amount_in).await
-        {
-            info!(
-                "{}",
-                format_quote_summary("Full Path (Exact-In)", &path, amount_in, final_out)
-            );
-            if let Some(min_out) = amount_out_min {
-                let slippage_tolerance =
-                    (1.0 - (min_out.as_u128() as f64 / final_out.as_u128() as f64)) * 100.0;
-                info!(
-                    "   -> Slippage Tolerance: Max {:.2}% (User expects at least {} vs actual {})",
-                    slippage_tolerance,
-                    human(min_out, 18),
-                    human(final_out, 18)
-                );
+    for (i, token) in path_to_cache.windows(2).enumerate(){
+        
+        let token_in = token[0];
+        let token_out = token[1];
+        
+        // Ensure we have token metadata in cache (already done above).
+        let (sym_in, dec_in) = get_token_info_from_cache(token_in, &cache_guard);
+        let (sym_out, dec_out) = get_token_info_from_cache(token_out, &cache_guard);
+        info!("Hop #{} : {} -> {} \n {} -> {}", i, sym_in, sym_out, token_in, token_out );
+
+        // Resolve pair and reserves
+        let factory = IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
+        let pair_addr: Address = factory.get_pair(token_in, token_out).call().await?;
+        if pair_addr.is_zero() {
+            log::warn!("No pair for {} -> {}", sym_in, sym_out);
+        } else {
+            let pair = IUniswapV2Pair::new(pair_addr, provider.clone());
+            let token0: Address = pair.token_0().call().await?;
+            let (r0, r1, _): (u128, u128, u32) = pair.get_reserves().call().await?;
+            let (reserve_in, reserve_out) = if token_in == token0 {
+                (U256::from(r0), U256::from(r1))
+            } else {
+                (U256::from(r1), U256::from(r0))
+            };
+
+            match &action {
+                // ---------- EXACT-IN ----------
+                QuickSwapAction::SwapExactTokensForTokens {
+                    amount_in,
+                    amount_out_min,
+                    ..
+                }
+                | QuickSwapAction::SwapExactTokensForETH {
+                    amount_in,
+                    amount_out_min,
+                    ..
+                }
+                | QuickSwapAction::SwapExactETHForTokens {
+                    amount_in,
+                    amount_out_min,
+                    ..
+                }
+                | QuickSwapAction::SwapExactTokensForTokensSupportingFeeOnTransferTokens {
+                    amount_in,
+                    amount_out_min,
+                    ..
+                }
+                | QuickSwapAction::SwapExactTokensForETHSupportingFeeOnTransferTokens {
+                    amount_in,
+                    amount_out_min,
+                    ..
+                }
+                | QuickSwapAction::SwapExactETHForTokensSupportingFeeOnTransferTokens {
+                    amount_in,
+                    amount_out_min,
+                    ..
+                } => {
+                    let expected_out = get_v2_amount_out(*amount_in, reserve_in, reserve_out);
+                    let fee_in = (*amount_in).saturating_mul(U256::from(3)) / U256::from(1000);
+                    let impact_pct =
+                        price_impact_percent_norm(*amount_in, expected_out, reserve_in, reserve_out, dec_out, dec_in);
+                    if impact_pct > 30.0 {
+
+                        return Err(anyhow!("Too big slippage (sus)"));
+                    }
+
+                    // user slippage tolerance vs our quote
+                    let tol_pct = if expected_out.is_zero() {
+                        0.0
+                    } else {
+                        // max negative slippage user allows = 1 - minOut/expectedOut
+                        let num = expected_out
+                            .saturating_sub(*amount_out_min)
+                            .max(U256::zero());
+                        let bps = num.saturating_mul(U256::from(10_000u64)) / expected_out;
+                        (bps.as_u128() as f64) / 100.0
+                    };
+
+                    info!(
+                        concat!(
+                            "[QSv2] EXACT-IN  {} -> {}\n",
+                            "reserves  {} / {} ",
+                            "  amount_in:   {} {}\n",
+                            "  expected_out:{} {}\n",
+                            "  fee(0.30%):  {} {}\n",
+                            "  spot vs exec price impact: {:.3}%\n",
+                            "  minOut (tx): {} {}  |  tolerance: -{:.2}%\n",
+                            "  pair: {:?}\n",
+                        ),
+                        sym_in,
+                        sym_out,
+                        human(reserve_in, dec_in),
+                        human(reserve_out,dec_out),
+                        human(*amount_in, dec_in),
+                        sym_in,
+                        human(expected_out, dec_out),
+                        sym_out,
+                        human(fee_in, dec_in),
+                        sym_in,
+                        impact_pct,
+                        human(*amount_out_min, dec_out),
+                        sym_out,
+                        tol_pct,
+                        pair_addr
+                    );
+                }
+
+                // ---------- EXACT-OUT ----------
+                QuickSwapAction::SwapTokensForExactTokens {
+                    amount_out,
+                    amount_in_max,
+                    ..
+                }
+                | QuickSwapAction::SwapTokensForExactETH {
+                    amount_out,
+                    amount_in_max,
+                    ..
+                }
+                | QuickSwapAction::SwapETHForExactTokens {
+                    amount_out,
+                    amount_in_max,
+                    ..
+                } => {
+                    
+                    let required_in =
+                        v2_amount_in_for_exact_out(*amount_out, reserve_in, reserve_out);
+                    let fee_in = required_in.saturating_mul(U256::from(3)) / U256::from(1000);
+
+                    // slippage tolerance user set on max input: (maxIn / requiredIn - 1)
+                    let tol_pct = if required_in.is_zero() {
+                        0.0
+                    } else {
+                        let bps = (*amount_in_max)
+                            .saturating_mul(U256::from(10_000u64))
+                            .checked_div(required_in)
+                            .unwrap_or_default()
+                            .saturating_sub(U256::from(10_000u64));
+                        (bps.as_u128() as f64) / 100.0
+                    };
+
+                    // "execution price impact" isn’t directly defined for exact-out,
+                    // but we can show spot vs implied execution price of the trade
+                    let impact_pct =
+                        price_impact_percent_norm(required_in, *amount_out, reserve_in, reserve_out, dec_out, dec_in);
+
+                    info!(
+                        concat!(
+                            "[QSv2] EXACT-OUT {} -> {}\n",
+                            "  desired_out: {} {}\n",
+                            "  required_in: {} {}\n",
+                            "  fee(0.30%):  {} {}\n",
+                            "  spot vs exec price impact: {:.3}%\n",
+                            "  maxIn (tx):  {} {}  |  tolerance: +{:.2}%\n",
+                            "  pair: {:?}\n"
+                        ),
+                        sym_in,
+                        sym_out,
+                        human(*amount_out, dec_out),
+                        sym_out,
+                        human(required_in, dec_in),
+                        sym_in,
+                        human(fee_in, dec_in),
+                        sym_in,
+                        impact_pct,
+                        human(*amount_in_max, dec_in),
+                        sym_in,
+                        tol_pct,
+                        pair_addr
+                    );
+                }
+
+                // Fallback for any future variants
+                _ => {
+                    info!("Fallback case");
+                }
             }
         }
     }
+
 
     let factory = IUniswapV2Factory::new(*QUICKSWAP_FACTORY_ADDR, provider.clone());
     let mut current_amount_in = initial_amount_in.unwrap_or_default(); // Tracks amount for the next hop
 
     // For each hop A -> B, resolve pair, calculate details, and build SwapInfo
-    for (i, w) in path.windows(2).enumerate() {
+    for (i, w) in path_to_cache.windows(2).enumerate() {
         let token_in = w[0];
         let token_out = w[1];
 
@@ -728,7 +612,7 @@ pub async fn extract_swap_info_polygon_with_cache(
             direction,
         });
     }
-    info!("-----------------------------------------------------------------");
+    println!("-----------------------------------------------------------------");
     Ok(out)
 }
 
